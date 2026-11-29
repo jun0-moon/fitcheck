@@ -20,7 +20,7 @@ load_dotenv()
 
 T = TypeVar("T", bound=BaseModel)
 
-MODEL = os.getenv("FITCHECK_MODEL", "gemini-4-hydrogen")
+MODEL = os.getenv("FITCHECK_MODEL", "gemini-3.5-flash-lite")
 LOG_PATH = Path("logs/run.jsonl")
 RETRY_BASE_DELAY = 3  # 초. 503/504 같은 일시적 서버 오류를 위한 대기 시간
 
