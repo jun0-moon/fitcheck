@@ -34,49 +34,53 @@ def read_text(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
-def step_label(step: str) -> str:
+def new_state() -> dict:
+    return {"phase": None, "skill": "", "started": set(), "total": 0}
+
+
+def apply_event(state: dict, ev: dict) -> None:
+    """진행 이벤트를 받아 '지금 어느 단계인지'를 갱신한다."""
+    step, status = ev["step"], ev["status"]
     if step == "extract":
-        return "1단계 · 공고에서 요구사항 추출"
-    if step.startswith("match:"):
-        return f"2단계 · '{step.split(':', 1)[1]}' 포트폴리오 매칭"
-    if step == "evaluate":
-        return "3단계 · 적합도 평가와 보완 제안 작성"
-    if step == "verify":
-        return "4단계 · 근거 검증"
-    return step
+        state["phase"] = "extract"
+    elif step == "match" and status == "start":
+        state["phase"] = "match"
+        state["total"] = ev["total"]
+    elif step.startswith("match:"):
+        state["phase"] = "match"
+        if status == "running":  # 실제로 호출을 시작한 기술만 표시한다
+            name = step.split(":", 1)[1]
+            state["skill"] = name
+            state["started"].add(name)
+    elif step == "evaluate":
+        state["phase"] = "evaluate"
+    elif step == "verify" and status == "done":
+        state["phase"] = "recheck" if ev.get("will_retry") else "report"
 
 
-def step_line(ev: dict) -> str:
-    """이벤트 하나를 '아이콘 + 단계 이름 + 상태' 한 줄로 만든다."""
-    status = ev["status"]
-    icon = {"waiting": "⏳", "running": "🔄", "done": "✅", "retry": "⚠️", "failed": "❌"}[status]
-    detail = ""
-    if status == "waiting":
-        detail = f"무료 티어 호출 한도 때문에 {ev['seconds']}초 대기 중"
-    elif status == "running":
-        detail = "진행 중"
-    elif status == "retry":
-        detail = f"일시적 오류, {ev['delay']}초 뒤 다시 시도합니다"
-    elif status == "failed":
-        detail = "실패"
-    elif status == "done":
-        if ev["step"] == "verify":
-            if ev["passed"]:
-                detail = "통과"
-            else:
-                icon = "⚠️"
-                detail = (
-                    "근거 부족, 평가를 다시 만듭니다"
-                    if ev["will_retry"]
-                    else "근거 부족, 확인되지 않은 항목을 제외했습니다"
-                )
-        else:
-            detail = f"{ev['latency_ms'] / 1000:.1f}초"
-    return f"{icon} {step_label(ev['step'])} — {detail}"
+def status_text(state: dict):
+    """상태를 화면에 보여 줄 한 줄로 만든다. 아직 단계를 모르면 None."""
+    phase = state["phase"]
+    if phase == "extract":
+        return "채용공고에서 요구 기술을 찾는 중..."
+    if phase == "match":
+        text = "내 포트폴리오와 비교하는 중..."
+        if state["skill"]:
+            text += f" {state['skill']}"
+            if state["total"]:
+                text += f" ({len(state['started'])}/{state['total']})"
+        return text
+    if phase == "evaluate":
+        return "적합도를 평가하고 보완점을 정리하는 중..."
+    if phase == "recheck":
+        return "근거를 다시 확인하는 중..."
+    if phase == "report":
+        return "리포트를 정리하는 중..."
+    return None
 
 
 def run_with_progress(jd_text: str, projects: dict):
-    """파이프라인을 별도 스레드에서 돌리고, 진행 상황을 화면에 실시간으로 보여 준다.
+    """파이프라인을 별도 스레드에서 돌리고, 지금 하는 일을 한 줄로 보여 준다.
 
     화면 갱신은 이 함수(메인 스레드)만 한다. 워커 스레드는 이벤트를 큐에 넣기만 한다.
     """
@@ -91,37 +95,25 @@ def run_with_progress(jd_text: str, projects: dict):
 
     set_progress_callback(events.put)
     thread = threading.Thread(target=worker, daemon=True)
-    start = time.time()
-    states: dict = {}  # 단계 이름 -> 가장 최근 이벤트 (처음 나온 순서 유지)
-    peak = 0.0
+    current = "분석을 시작하는 중..."
+    state = new_state()
     try:
         thread.start()
-        with st.status("분석 중입니다...", expanded=True) as status:
-            bar = st.progress(0.0, text="준비 중")
-            board = st.empty()
+        with st.status(current, expanded=False) as status:
             while thread.is_alive() or not events.empty():
                 try:
-                    ev = events.get(timeout=0.3)
-                    states[ev["step"]] = ev
+                    apply_event(state, events.get(timeout=0.3))
                 except queue.Empty:
-                    pass
-
-                llm_steps = [k for k in states if k != "verify"]
-                done = sum(1 for k in llm_steps if states[k]["status"] == "done")
-                n_match = sum(1 for k in llm_steps if k.startswith("match:"))
-                total = 2 + max(n_match, 1)  # 추출 1 + 매칭 N + 평가 1
-                peak = max(peak, min(done / total, 0.99))  # 뒤로 줄어들지 않게
-                bar.progress(
-                    peak,
-                    text=f"{done}/{total} 단계 완료 · 경과 {int(time.time() - start)}초",
-                )
-                board.markdown("\n\n".join(step_line(e) for e in states.values()))
+                    continue
+                text = status_text(state)
+                if text and text != current:
+                    current = text
+                    status.update(label=current)
 
             thread.join()
             if "error" in holder:
-                status.update(label="분석 실패", state="error", expanded=True)
+                status.update(label="분석에 실패했습니다", state="error", expanded=False)
             else:
-                bar.progress(1.0, text=f"완료 · 총 {int(time.time() - start)}초")
                 status.update(label="분석 완료", state="complete", expanded=False)
     finally:
         set_progress_callback(None)

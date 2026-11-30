@@ -6,11 +6,10 @@ LLM이 댄 근거는 코드로 다시 검증한다(근거 문장이 해당 프�
 from concurrent.futures import ThreadPoolExecutor
 
 from .extract import is_grounded
-from .llm import generate_structured, log_event, wrap_untrusted
+from .llm import emit_progress, generate_structured, log_event, wrap_untrusted
 from .portfolio import portfolio_as_text
 from .schemas import JobRequirements, MatchResult, Skill
 
-#TODO: 프롬프트 최적화 필요
 SYSTEM = """너는 요구 기술 하나에 대해 포트폴리오에서 근거를 찾는 매처다.
 규칙:
 - <portfolio> 안에 실제로 적힌 내용만 근거로 쓴다. 없는 경험을 만들어 내지 않는다.
@@ -62,5 +61,6 @@ def match_all(
     projects: dict[str, str],
     max_workers: int = 3,  # 무료 티어 분당 호출 제한을 고려해 작게 유지
 ) -> list[MatchResult]:
+    emit_progress("match", "start", total=len(requirements.skills))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         return list(pool.map(lambda s: match_skill(s, projects), requirements.skills))
