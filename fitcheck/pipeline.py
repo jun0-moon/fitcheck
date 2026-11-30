@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 from .evaluate import evaluate_fit
 from .extract import extract_requirements
-from .llm import log_event
+from .llm import emit_progress, log_event
 from .match import match_all
 from .schemas import FitReport, JobRequirements, MatchResult
 from .verify import find_ungrounded_sources
@@ -37,6 +37,9 @@ def run_pipeline(
             attempt=attempt,
             status="pass" if not bad else "fail",
             bad=bad,
+        )
+        emit_progress(
+            "verify", "done", passed=not bad, will_retry=bool(bad) and attempt < max_regen
         )
         if not bad:
             return RunResult(requirements, matches, report, verified=True)

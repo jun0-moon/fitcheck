@@ -20,19 +20,20 @@ load_dotenv()
 
 T = TypeVar("T", bound=BaseModel)
 
-MODEL = os.getenv("FITCHECK_MODEL", "gemini-3.5-flash-lite")
+MODEL = os.getenv("FITCHECK_MODEL", "gemini-4-hydrogen")
 LOG_PATH = Path("logs/run.jsonl")
 RETRY_BASE_DELAY = 3  # 초. 503/504 같은 일시적 서버 오류를 위한 대기 시간
 
 # 무료 티어는 모델별로 분당 호출 수(RPM)가 제한된다. 한도를 넘지 않도록 호출 간격을 벌린다.
 # 한도는 https://ai.dev/rate-limit 에서 확인하고, 유료 티어나 한도가 큰 모델이면 .env 에서 올린다.
 RPM = int(os.getenv("FITCHECK_RPM", "5"))
+TIMEOUT_S = int(os.getenv("FITCHECK_TIMEOUT", "120"))  # 호출 1회당 응답 대기 시간(초)
 _MIN_INTERVAL = 60.0 / RPM + 1.0  # 1초는 안전 여유
 _rate_lock = threading.Lock()
 _next_slot = 0.0
 
 
-def _wait_for_slot() -> None:
+def _wait_for_slot(step: str = "") -> None:
     """다음 호출 차례가 올 때까지 기다린다. 여러 스레드가 동시에 불러도 안전하다."""
     global _next_slot
     with _rate_lock:
@@ -41,7 +42,30 @@ def _wait_for_slot() -> None:
         _next_slot = start_at + _MIN_INTERVAL
     wait = start_at - now
     if wait > 0:
+        if step and wait > 1:
+            emit_progress(step, "waiting", seconds=int(wait))
         time.sleep(wait)
+
+# 화면(UI)에 진행 상황을 알려 주는 콜백. 한 번에 한 사람이 쓰는 데모용이라 전역으로 둔다.
+_progress_cb = None
+
+
+def set_progress_callback(cb) -> None:
+    """cb(event: dict) 를 등록한다. None 이면 해제. 이벤트 예: {"step": "extract", "status": "running"}"""
+    global _progress_cb
+    _progress_cb = cb
+
+
+def emit_progress(step: str, status: str, **info) -> None:
+    """진행 상황을 알린다. status: waiting | running | done | retry | failed"""
+    cb = _progress_cb
+    if cb is None:
+        return
+    try:
+        cb({"step": step, "status": status, **info})
+    except Exception:
+        pass  # 화면 표시 오류가 분석을 멈추게 하면 안 된다
+
 
 _client = None
 
@@ -52,7 +76,7 @@ def _get_client() -> genai.Client:
         # GEMINI_API_KEY 환경변수를 자동으로 읽는다
         _client = genai.Client(
             http_options=types.HttpOptions(
-                timeout=60_000,  # 60초 안에 응답이 없으면 실패 처리
+                timeout=TIMEOUT_S * 1000,  # 이 시간 안에 응답이 없으면 실패 처리
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
         )
@@ -88,7 +112,8 @@ def generate_structured(
     """프롬프트를 보내 schema 형태의 결과를 받는다. 실패하면 max_retries 까지 재시도."""
     last_error = None
     for attempt in range(max_retries + 1):
-        _wait_for_slot()
+        _wait_for_slot(step)
+        emit_progress(step, "running", attempt=attempt)
         start = time.time()
         try:
             resp = _get_client().models.generate_content(
@@ -108,7 +133,9 @@ def generate_structured(
                 latency_ms=int((time.time() - start) * 1000),
                 model=MODEL,
             )
-            print(f"[{step}] 완료 ({int((time.time() - start) * 1000)}ms)", flush=True)
+            latency_ms = int((time.time() - start) * 1000)
+            print(f"[{step}] 완료 ({latency_ms}ms)", flush=True)
+            emit_progress(step, "done", latency_ms=latency_ms)
             return result
         except Exception as e:  # 네트워크/검증 오류 모두 재시도 대상
             last_error = e
@@ -117,5 +144,7 @@ def generate_structured(
                 delay = RETRY_BASE_DELAY * (2 ** attempt)  # 3초, 6초, ...
                 if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
                     delay = max(delay, 15)  # 한도 초과는 분 단위로 풀리므로 더 기다린다
+                emit_progress(step, "retry", delay=delay, attempt=attempt, max_retries=max_retries)
                 time.sleep(delay)
+    emit_progress(step, "failed")
     raise RuntimeError(f"[{step}] {max_retries + 1}회 시도 후 실패: {last_error}")

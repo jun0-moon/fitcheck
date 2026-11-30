@@ -4,12 +4,14 @@
 핵심 로직은 fitcheck/ 패키지에 있고, 이 파일은 입력과 결과 표시만 담당한다.
 """
 import json
+import queue
+import threading
 import time
 from pathlib import Path
 
 import streamlit as st
 
-from fitcheck.llm import LOG_PATH, MODEL
+from fitcheck.llm import LOG_PATH, MODEL, set_progress_callback
 from fitcheck.pipeline import run_pipeline
 from fitcheck.portfolio import load_portfolio
 from fitcheck.report import render_markdown
@@ -30,6 +32,100 @@ SAMPLES = {
 @st.cache_data
 def read_text(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
+
+
+def step_label(step: str) -> str:
+    if step == "extract":
+        return "1단계 · 공고에서 요구사항 추출"
+    if step.startswith("match:"):
+        return f"2단계 · '{step.split(':', 1)[1]}' 포트폴리오 매칭"
+    if step == "evaluate":
+        return "3단계 · 적합도 평가와 보완 제안 작성"
+    if step == "verify":
+        return "4단계 · 근거 검증"
+    return step
+
+
+def step_line(ev: dict) -> str:
+    """이벤트 하나를 '아이콘 + 단계 이름 + 상태' 한 줄로 만든다."""
+    status = ev["status"]
+    icon = {"waiting": "⏳", "running": "🔄", "done": "✅", "retry": "⚠️", "failed": "❌"}[status]
+    detail = ""
+    if status == "waiting":
+        detail = f"무료 티어 호출 한도 때문에 {ev['seconds']}초 대기 중"
+    elif status == "running":
+        detail = "진행 중"
+    elif status == "retry":
+        detail = f"일시적 오류, {ev['delay']}초 뒤 다시 시도합니다"
+    elif status == "failed":
+        detail = "실패"
+    elif status == "done":
+        if ev["step"] == "verify":
+            if ev["passed"]:
+                detail = "통과"
+            else:
+                icon = "⚠️"
+                detail = (
+                    "근거 부족, 평가를 다시 만듭니다"
+                    if ev["will_retry"]
+                    else "근거 부족, 확인되지 않은 항목을 제외했습니다"
+                )
+        else:
+            detail = f"{ev['latency_ms'] / 1000:.1f}초"
+    return f"{icon} {step_label(ev['step'])} — {detail}"
+
+
+def run_with_progress(jd_text: str, projects: dict):
+    """파이프라인을 별도 스레드에서 돌리고, 진행 상황을 화면에 실시간으로 보여 준다.
+
+    화면 갱신은 이 함수(메인 스레드)만 한다. 워커 스레드는 이벤트를 큐에 넣기만 한다.
+    """
+    events: queue.Queue = queue.Queue()
+    holder: dict = {}
+
+    def worker() -> None:
+        try:
+            holder["result"] = run_pipeline(jd_text, projects)
+        except Exception as e:  # noqa: BLE001
+            holder["error"] = e
+
+    set_progress_callback(events.put)
+    thread = threading.Thread(target=worker, daemon=True)
+    start = time.time()
+    states: dict = {}  # 단계 이름 -> 가장 최근 이벤트 (처음 나온 순서 유지)
+    peak = 0.0
+    try:
+        thread.start()
+        with st.status("분석 중입니다...", expanded=True) as status:
+            bar = st.progress(0.0, text="준비 중")
+            board = st.empty()
+            while thread.is_alive() or not events.empty():
+                try:
+                    ev = events.get(timeout=0.3)
+                    states[ev["step"]] = ev
+                except queue.Empty:
+                    pass
+
+                llm_steps = [k for k in states if k != "verify"]
+                done = sum(1 for k in llm_steps if states[k]["status"] == "done")
+                n_match = sum(1 for k in llm_steps if k.startswith("match:"))
+                total = 2 + max(n_match, 1)  # 추출 1 + 매칭 N + 평가 1
+                peak = max(peak, min(done / total, 0.99))  # 뒤로 줄어들지 않게
+                bar.progress(
+                    peak,
+                    text=f"{done}/{total} 단계 완료 · 경과 {int(time.time() - start)}초",
+                )
+                board.markdown("\n\n".join(step_line(e) for e in states.values()))
+
+            thread.join()
+            if "error" in holder:
+                status.update(label="분석 실패", state="error", expanded=True)
+            else:
+                bar.progress(1.0, text=f"완료 · 총 {int(time.time() - start)}초")
+                status.update(label="분석 완료", state="complete", expanded=False)
+    finally:
+        set_progress_callback(None)
+    return holder.get("result"), holder.get("error")
 
 
 def show_run_log(limit: int = 30) -> None:
@@ -156,14 +252,14 @@ if "Injection" in choice:
 
 if st.button("분석 시작", type="primary", disabled=not jd_text.strip()):
     start = time.time()
-    try:
-        with st.spinner("분석 중입니다. 모델과 호출 한도에 따라 1~2분 걸릴 수 있어요."):
-            st.session_state["result"] = run_pipeline(jd_text, projects)
-            st.session_state["elapsed"] = time.time() - start
-    except Exception as e:
+    result, error = run_with_progress(jd_text, projects)
+    if error:
         st.session_state.pop("result", None)
-        st.error(f"분석에 실패했습니다: {e}")
+        st.error(f"분석에 실패했습니다: {error}")
         st.caption("자세한 원인은 아래 '실행 기록'에서 확인할 수 있습니다.")
+    else:
+        st.session_state["result"] = result
+        st.session_state["elapsed"] = time.time() - start
 
 if "result" in st.session_state:
     show_result(st.session_state["result"], st.session_state.get("elapsed", 0.0))
